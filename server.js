@@ -35,6 +35,18 @@ const calls = new Map(); // id -> {id,a,b,st:"ringing"|"active",t}
 const callOf = new Map(); // name -> call
 const notes = {}; // name -> [ข้อความสั้นๆ ให้แอดออนแจ้งผู้เล่น]
 let callSeq = 0;
+// เชื่อมแบบ "พิมพ์รหัสในเกม": เว็บสร้างรหัส -> ผู้เล่นพิมพ์รหัสในเมนูไมค์ในเกม -> เว็บรับโทเคน (ลดเวลาที่ต้องสลับออกจากเกม สำหรับ iOS)
+const pairs = new Map(); // pairId -> {code, name, token, exp}
+const pairByCode = new Map(); // code -> pairId
+const pairTries = new Map(); // ชื่อผู้เล่น -> [เวลาที่ลอง]
+const PAIR_MS = 15 * 60 * 1000;
+// เชื่อมแบบ "ใส่ชื่อ Xbox บนเว็บ ก่อนเข้าเกม" (เหมาะกับ iOS): เว็บแจ้งชื่อ -> ผู้เล่นกดอนุญาตในเกมครั้งเดียว -> เว็บได้โทเคนเอง
+const claims = new Map(); // claimId(ลับ) -> {pub, name, state, token, exp}
+const claimPub = new Map(); // pub -> claimId
+const claimBlock = new Map(); // ชื่อ -> เวลาที่ถูกบล็อก (หลังกดปฏิเสธ)
+const CLAIM_MS = 20 * 60 * 1000;
+const occMap = new Map(); // "ก|ข" -> {n,t} จำนวนบล็อกทึบที่กั้นระหว่างผู้เล่น (แอดออนตรวจให้)
+const occKey = (a, b) => (a < b ? a + "|" + b : b + "|" + a);
 let nextId = 1;
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -77,6 +89,61 @@ function limited(ip, max = 10, windowMs = 60000) {
 }
 const ipOf = (req) => (req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket.remoteAddress;
 
+/* ---------- เชื่อมด้วยชื่อ Xbox (ผู้เล่นอนุมัติในเกม) ---------- */
+function cleanName(n) {
+  n = String(n || "").replace(/[\u0000-\u001f]/g, "").trim();
+  return n.length >= 1 && n.length <= 32 ? n : "";
+}
+function newClaim(name) {
+  const now = Date.now();
+  for (const [id, c] of claims) if (c.exp < now) { claimPub.delete(c.pub); claims.delete(id); }
+  if ((claimBlock.get(name) || 0) > now) return { error: "ชื่อนี้ปฏิเสธคำขอไว้ ลองใหม่ภายหลัง 10 นาที" };
+  const mine = [...claims.values()].filter((c) => c.name === name && c.state === "pending");
+  if (mine.length >= 3) return { error: "มีคำขอค้างอยู่แล้ว รอสักครู่หรือกดอนุญาตในเกม" };
+  if (claims.size > 800) return { error: "ระบบไม่ว่าง ลองใหม่อีกครั้ง" };
+  const id = crypto.randomBytes(18).toString("base64url");
+  const pub = crypto.randomBytes(5).toString("hex");
+  claims.set(id, { pub, name, state: "pending", token: null, exp: now + CLAIM_MS });
+  claimPub.set(pub, id);
+  return { id };
+}
+function claimDecision(name, pub, ok) {
+  const id = claimPub.get(String(pub));
+  const c = id && claims.get(id);
+  if (!c || c.name !== name || c.state !== "pending") return;
+  if (ok) { c.state = "approved"; c.token = makeToken(name); note(name, "อนุญาตแล้ว กลับไปที่หน้าเว็บ/แอปได้เลย"); }
+  else { c.state = "denied"; claimBlock.set(name, Date.now() + 10 * 60 * 1000); note(name, "ปฏิเสธคำขอเชื่อมไมค์แล้ว"); }
+}
+function pendingClaimFor(name) {
+  const now = Date.now();
+  for (const c of claims.values()) if (c.name === name && c.state === "pending" && c.exp > now) return c.pub;
+  return null;
+}
+
+/* ---------- เชื่อมแบบพิมพ์รหัสในเกม ---------- */
+function newPair() {
+  const now = Date.now();
+  for (const [id, p] of pairs) if (p.exp < now) { pairByCode.delete(p.code); pairs.delete(id); }
+  if (pairs.size > 500) return null;
+  let code;
+  do { code = String(crypto.randomInt(100000, 1000000)); } while (pairByCode.has(code));
+  const id = crypto.randomBytes(18).toString("base64url");
+  pairs.set(id, { code, name: null, token: null, exp: now + PAIR_MS });
+  pairByCode.set(code, id);
+  return { pairId: id, code };
+}
+function tryPair(name, code) {
+  const now = Date.now();
+  const t = (pairTries.get(name) || []).filter((x) => now - x < 60000);
+  t.push(now); pairTries.set(name, t);
+  if (t.length > 6) return note(name, "ลองรหัสบ่อยเกินไป รอ 1 นาทีแล้วลองใหม่");
+  const id = pairByCode.get(String(code || "").trim());
+  const p = id && pairs.get(id);
+  if (!p || p.exp < now) return note(name, "รหัสไม่ถูกต้องหรือหมดอายุ ให้สร้างรหัสใหม่ที่หน้าเว็บ");
+  p.name = name; p.token = makeToken(name);
+  note(name, "เชื่อมไมค์สำเร็จ! กลับไปที่หน้าเว็บ/แอปเพื่อเริ่มใช้งาน");
+}
+
 /* ---------- โทรศัพท์ในเกม ---------- */
 const RING_MS = 30000;
 function note(n, msg) { (notes[n] = notes[n] || []).push(msg); }
@@ -93,6 +160,8 @@ function callInfo(n) {
 function handleEvent(ev) {
   const n = ev && ev.n;
   if (typeof n !== "string" || !mc.has(n)) return;
+  if (ev.t === "pair") return tryPair(n, ev.code);
+  if (ev.t === "claim") return claimDecision(n, ev.pub, ev.ok === true);
   const cur = callOf.get(n);
   if (ev.t === "call") {
     const to = String(ev.to || "");
@@ -135,13 +204,20 @@ function recompute() {
       const dist = Math.hypot(dx, dy, dz);
       if (dist > ps.range) continue;
       const near = ps.range * 0.25;
-      const vol = dist <= near ? 1 : 1 - (dist - near) / (ps.range - near);
+      const baseVol = dist <= near ? 1 : 1 - (dist - near) / (ps.range - near);
+      // มีกำแพง/บล็อกทึบกั้น: เสียงเล็ดลอดมาเบาๆ (oc 0..1 = จำนวนบล็อกที่กั้น/5) ฝั่งผู้ฟังจะทำให้เสียงอู้ตามด้วย
+      const oc = Math.min(1, ((occMap.get(occKey(s.name, l.name)) || { n: 0 }).n) / 5);
+      const vol = baseVol * (1 - 0.7 * oc);
       // pan: ซ้าย -1 .. ขวา +1 ตามทิศที่ผู้ฟังหันหน้า (yaw ของ MC: 0 = หัน +Z)
       const yaw = (pl.yaw * Math.PI) / 180;
       const hd = Math.hypot(dx, dz);
       let pan = 0;
       if (hd > 0.5) pan = clamp(((dx * -Math.cos(yaw) + dz * -Math.sin(yaw)) / hd) * 0.85, -1, 1);
-      l.hear[s.id] = [+vol.toFixed(2), +pan.toFixed(2)];
+      // ทิศทางจริงแบบ 3 มิติ: az = มุมจากด้านหน้าของผู้ฟัง (บวก = ขวา), el = มุมเงย/ก้ม
+      const fx = -Math.sin(yaw), fz = Math.cos(yaw), rx = -Math.cos(yaw), rz = -Math.sin(yaw);
+      const az = Math.atan2(dx * rx + dz * rz, dx * fx + dz * fz);
+      const el = Math.atan2(dy, Math.max(hd, 0.001));
+      l.hear[s.id] = [+vol.toFixed(2), +pan.toFixed(2), 0, +az.toFixed(2), +el.toFixed(2), +oc.toFixed(2)];
       s.audience.push(l);
     }
   }
@@ -153,7 +229,7 @@ function recompute() {
       if (!s || !l || !s.ready || !l.ready) continue;
       const ps = mc.get(s.name), pl = mc.get(l.name);
       if (!ps || !pl || !ps.mic || ps.deaf || pl.deaf) continue;
-      l.hear[s.id] = [1, 0, 1];
+      l.hear[s.id] = [1, 0, 1, 0, 0, 0];
       if (!s.audience.includes(l)) s.audience.push(l);
     }
   }
@@ -171,7 +247,7 @@ function recompute() {
       v: c.hear || {},
       names,
       me: ps
-        ? { online: true, mic: ps.mic, deaf: ps.deaf, range: ps.range, gain: ps.gain, agc: ps.agc, call: callInfo(c.name), speaking: Date.now() - c.lastVoice < 500 }
+        ? { online: true, mic: ps.mic, deaf: ps.deaf, range: ps.range, gain: ps.gain, agc: ps.agc, uw: !!ps.uw, call: callInfo(c.name), speaking: Date.now() - c.lastVoice < 500 }
         : { online: false },
     }));
   }
@@ -186,10 +262,11 @@ function body(req, max = 256 * 1024) {
     req.on("end", () => { try { res(JSON.parse(b || "{}")); } catch (e) { rej(e); } });
   });
 }
-const send = (res, code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
+const send = (res, code, obj) => { res.writeHead(code, { "content-type": "application/json", "access-control-allow-origin": "*" }); res.end(JSON.stringify(obj)); };
 
 const server = http.createServer(async (req, res) => {
   const url = req.url.split("?")[0];
+  if (req.method === "OPTIONS") { res.writeHead(204, { "access-control-allow-origin": "*", "access-control-allow-methods": "GET,POST,OPTIONS", "access-control-allow-headers": "content-type", "access-control-max-age": "86400" }); return res.end(); }
   try {
     if (req.method === "POST" && url === "/api/mc/sync") {
       if (req.headers["x-api-key"] !== API_KEY) return send(res, 401, { ok: false });
@@ -204,12 +281,14 @@ const server = http.createServer(async (req, res) => {
           ...old,
           x: num(p.x), y: num(p.y), z: num(p.z), d: String(p.d || "overworld"), yaw: num(p.yaw),
           mic: p.mic !== false, deaf: p.deaf === true, range: clamp(Math.round(num(p.range, 15)), 1, MAX_RANGE),
-          gain: clamp(num(p.gain, 1), 0.25, 4), agc: p.agc !== false, seen: now,
+          gain: clamp(num(p.gain, 1), 0.25, 4), agc: p.agc !== false, uw: p.uw === true, seen: now,
         });
       }
       for (const [n, ps] of mc) if (!ps.sim && !seen.has(n)) { if (ps.code) codes.delete(ps.code); mc.delete(n); }
       for (const ev of Array.isArray(data.events) ? data.events.slice(0, 50) : []) handleEvent(ev);
       tickCalls();
+      for (const o of Array.isArray(data.occ) ? data.occ.slice(0, 400) : []) if (Array.isArray(o) && o.length === 3) occMap.set(occKey(String(o[0]), String(o[1])), { n: clamp(Math.round(num(o[2])), 0, 8), t: now });
+      for (const [k, v] of occMap) if (now - v.t > 4000) occMap.delete(k);
       const out = {};
       for (const n of seen) {
         const ps = mc.get(n);
@@ -219,6 +298,8 @@ const server = http.createServer(async (req, res) => {
         if (!connected) out[n].code = codeFor(n, ps);
         const ci = callInfo(n);
         if (ci) out[n].call = ci;
+        const cp = pendingClaimFor(n);
+        if (cp) out[n].claim = cp;
         if (notes[n] && notes[n].length) { out[n].note = notes[n].splice(0, 5); }
       }
       const apply = JSON.parse(JSON.stringify(pendingApply));
@@ -239,6 +320,34 @@ const server = http.createServer(async (req, res) => {
       const ps = mc.get(name);
       codes.delete(code); ps.code = null;
       return send(res, 200, { ok: true, name, token: makeToken(name) });
+    }
+    if (req.method === "POST" && url === "/api/pair/new") {
+      if (limited("pair:" + ipOf(req), 12)) return send(res, 429, { ok: false, error: "ลองบ่อยเกินไป รอสักครู่" });
+      const np = newPair();
+      return np ? send(res, 200, { ok: true, ...np }) : send(res, 503, { ok: false, error: "ระบบไม่ว่าง ลองใหม่อีกครั้ง" });
+    }
+    if (req.method === "POST" && url === "/api/claim/new") {
+      if (limited("claim:" + ipOf(req), 8)) return send(res, 429, { ok: false, error: "ลองบ่อยเกินไป รอสักครู่" });
+      const data = await body(req);
+      const name = cleanName(data.name);
+      if (!name) return send(res, 400, { ok: false, error: "ใส่ชื่อ Xbox (ชื่อในเกม) ให้ถูกต้อง" });
+      const r = newClaim(name);
+      return r.error ? send(res, 429, { ok: false, error: r.error }) : send(res, 200, { ok: true, id: r.id });
+    }
+    if (req.method === "GET" && url === "/api/claim/status") {
+      const id = new URL(req.url, "http://x").searchParams.get("id") || "";
+      const c = claims.get(id);
+      if (!c || c.exp < Date.now()) return send(res, 200, { ok: true, state: "expired" });
+      if (c.state === "approved") { claims.delete(id); claimPub.delete(c.pub); return send(res, 200, { ok: true, state: "approved", token: c.token, name: c.name }); }
+      return send(res, 200, { ok: true, state: c.state, online: mc.has(c.name) });
+    }
+    if (req.method === "GET" && url === "/api/pair/status") {
+      const id = new URL(req.url, "http://x").searchParams.get("id") || "";
+      const p = pairs.get(id);
+      if (!p || p.exp < Date.now()) return send(res, 200, { ok: true, linked: false, expired: true });
+      if (!p.token) return send(res, 200, { ok: true, linked: false });
+      pairs.delete(id); pairByCode.delete(p.code);
+      return send(res, 200, { ok: true, linked: true, token: p.token, name: p.name });
     }
     if (url === "/api/info") return send(res, 200, { ok: true, sim: SIM, players: mc.size, max: MAX_RANGE });
     if (req.method === "GET" && FILES[url]) {
