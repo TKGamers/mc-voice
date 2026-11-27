@@ -29,7 +29,10 @@ if (!API_KEY || API_KEY.length < 12) {
 const mc = new Map(); // name -> {x,y,z,d,yaw,mic,deaf,range,seen,sim?,code?,codeExp?}
 const clients = new Set(); // {ws,id,name,ready,hear,audience,lastVoice}
 const byName = new Map();
-const codes = new Map(); // code -> name
+const codes = new Map(); // code -> {name, exp}
+const codeByName = new Map(); // name -> {code, exp} (ใช้รหัสเดิมซ้ำได้ถ้าเข้าเกมใหม่ภายในเวลา)
+const recent = new Map(); // name -> เวลาที่แอดออนส่งข้อมูลผู้เล่นคนนี้ล่าสุด (กันกรณีซิงก์ขาดช่วงสั้นๆ)
+const RECENT_MS = 120 * 1000;
 const pendingApply = {}; // name -> {mic,deaf,range,gain,agc}
 const calls = new Map(); // id -> {id,a,b,st:"ringing"|"active",t}
 const callOf = new Map(); // name -> call
@@ -66,16 +69,21 @@ function readToken(t) {
 }
 
 /* ---------- link code ---------- */
-function codeFor(name, ps) {
+function codeFor(name) {
   const now = Date.now();
-  if (ps.code && ps.codeExp > now) return ps.code;
-  if (ps.code) codes.delete(ps.code);
+  const cur = codeByName.get(name);
+  if (cur && cur.exp > now && codes.has(cur.code)) return cur.code;
+  if (cur) codes.delete(cur.code);
   let c;
   do { c = String(crypto.randomInt(100000, 1000000)); } while (codes.has(c));
-  codes.set(c, name);
-  ps.code = c;
-  ps.codeExp = now + 30 * 60 * 1000;
+  const exp = now + 30 * 60 * 1000;
+  codes.set(c, { name, exp });
+  codeByName.set(name, { code: c, exp });
   return c;
+}
+function dropCode(name) {
+  const cur = codeByName.get(name);
+  if (cur) { codes.delete(cur.code); codeByName.delete(name); }
 }
 
 /* ---------- rate limit ---------- */
@@ -90,6 +98,9 @@ function limited(ip, max = 10, windowMs = 60000) {
 const ipOf = (req) => (req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket.remoteAddress;
 
 /* ---------- เชื่อมด้วยชื่อ Xbox (ผู้เล่นอนุมัติในเกม) ---------- */
+// ชื่อเทียบแบบไม่สนตัวพิมพ์ใหญ่เล็ก ช่องว่าง _ และท้าย #1234 ของ Xbox (ชื่อที่พิมพ์ที่เว็บอาจไม่ตรงกับ player.name ในเกมเป๊ะๆ)
+const normName = (n) => String(n || "").normalize("NFKC").toLowerCase().replace(/#\d{1,6}$/, "").replace(/[\s_]+/g, "");
+function onlineKey(key) { for (const n of mc.keys()) if (normName(n) === key) return n; return null; }
 function cleanName(n) {
   n = String(n || "").replace(/[\u0000-\u001f]/g, "").trim();
   return n.length >= 1 && n.length <= 32 ? n : "";
@@ -97,26 +108,29 @@ function cleanName(n) {
 function newClaim(name) {
   const now = Date.now();
   for (const [id, c] of claims) if (c.exp < now) { claimPub.delete(c.pub); claims.delete(id); }
-  if ((claimBlock.get(name) || 0) > now) return { error: "ชื่อนี้ปฏิเสธคำขอไว้ ลองใหม่ภายหลัง 10 นาที" };
-  const mine = [...claims.values()].filter((c) => c.name === name && c.state === "pending");
+  const key = normName(name);
+  if (!key) return { error: "ใส่ชื่อ Xbox ให้ถูกต้อง" };
+  if ((claimBlock.get(key) || 0) > now) return { error: "ชื่อนี้ปฏิเสธคำขอไว้ ลองใหม่ภายหลัง 10 นาที" };
+  const mine = [...claims.values()].filter((c) => c.key === key && c.state === "pending");
   if (mine.length >= 3) return { error: "มีคำขอค้างอยู่แล้ว รอสักครู่หรือกดอนุญาตในเกม" };
   if (claims.size > 800) return { error: "ระบบไม่ว่าง ลองใหม่อีกครั้ง" };
   const id = crypto.randomBytes(18).toString("base64url");
   const pub = crypto.randomBytes(5).toString("hex");
-  claims.set(id, { pub, name, state: "pending", token: null, exp: now + CLAIM_MS });
+  claims.set(id, { pub, name, key, state: "pending", token: null, exp: now + CLAIM_MS });
   claimPub.set(pub, id);
   return { id };
 }
 function claimDecision(name, pub, ok) {
   const id = claimPub.get(String(pub));
   const c = id && claims.get(id);
-  if (!c || c.name !== name || c.state !== "pending") return;
-  if (ok) { c.state = "approved"; c.token = makeToken(name); note(name, "อนุญาตแล้ว กลับไปที่หน้าเว็บ/แอปได้เลย"); }
-  else { c.state = "denied"; claimBlock.set(name, Date.now() + 10 * 60 * 1000); note(name, "ปฏิเสธคำขอเชื่อมไมค์แล้ว"); }
+  if (!c || c.key !== normName(name) || c.state !== "pending") return;
+  if (ok) { c.state = "approved"; c.real = name; c.token = makeToken(name); note(name, "อนุญาตแล้ว กลับไปที่หน้าเว็บ/แอปได้เลย"); }
+  else { c.state = "denied"; claimBlock.set(c.key, Date.now() + 10 * 60 * 1000); note(name, "ปฏิเสธคำขอเชื่อมไมค์แล้ว"); }
 }
 function pendingClaimFor(name) {
   const now = Date.now();
-  for (const c of claims.values()) if (c.name === name && c.state === "pending" && c.exp > now) return c.pub;
+  const key = normName(name);
+  for (const c of claims.values()) if (c.key === key && c.state === "pending" && c.exp > now) return c.pub;
   return null;
 }
 
@@ -276,6 +290,7 @@ const server = http.createServer(async (req, res) => {
       for (const p of data.players || []) {
         if (!p || typeof p.n !== "string") continue;
         seen.add(p.n);
+        recent.set(p.n, now);
         const old = mc.get(p.n) || {};
         mc.set(p.n, {
           ...old,
@@ -284,7 +299,7 @@ const server = http.createServer(async (req, res) => {
           gain: clamp(num(p.gain, 1), 0.25, 4), agc: p.agc !== false, uw: p.uw === true, seen: now,
         });
       }
-      for (const [n, ps] of mc) if (!ps.sim && !seen.has(n)) { if (ps.code) codes.delete(ps.code); mc.delete(n); }
+      for (const [n, ps] of mc) if (!ps.sim && !seen.has(n)) mc.delete(n);
       for (const ev of Array.isArray(data.events) ? data.events.slice(0, 50) : []) handleEvent(ev);
       tickCalls();
       for (const o of Array.isArray(data.occ) ? data.occ.slice(0, 400) : []) if (Array.isArray(o) && o.length === 3) occMap.set(occKey(String(o[0]), String(o[1])), { n: clamp(Math.round(num(o[2])), 0, 8), t: now });
@@ -295,7 +310,7 @@ const server = http.createServer(async (req, res) => {
         const c = byName.get(n);
         const connected = !!(c && c.ready);
         out[n] = { c: connected ? 1 : 0, s: connected && Date.now() - c.lastVoice < 500 ? 1 : 0 };
-        if (!connected) out[n].code = codeFor(n, ps);
+        if (!connected) out[n].code = codeFor(n);
         const ci = callInfo(n);
         if (ci) out[n].call = ci;
         const cp = pendingClaimFor(n);
@@ -315,10 +330,11 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { ok: true, name, token: makeToken(name) });
       }
       const code = String(data.code || "").replace(/\D/g, "");
-      const name = codes.get(code);
-      if (!name || !mc.has(name)) return send(res, 404, { ok: false, error: "รหัสไม่ถูกต้องหรือหมดอายุ (ต้องอยู่ในเกมระหว่างกรอก)" });
-      const ps = mc.get(name);
-      codes.delete(code); ps.code = null;
+      const ent = codes.get(code);
+      if (!ent || ent.exp < Date.now()) return send(res, 404, { ok: false, error: "ไม่พบรหัสนี้ หรือรหัสหมดอายุ ให้ดูรหัสใหม่จากข้อความในเกม (บนจอ/แถบด้านล่าง) แล้วลองอีกครั้ง" });
+      const name = ent.name;
+      if (!mc.has(name) && Date.now() - (recent.get(name) || 0) > RECENT_MS) return send(res, 404, { ok: false, error: "รหัสถูกต้อง แต่ตอนนี้ไม่พบคุณในเกม (ต้องอยู่ในเซิร์ฟเวอร์ระหว่างกรอกรหัส) เข้าเกมแล้วลองใหม่" });
+      dropCode(name);
       return send(res, 200, { ok: true, name, token: makeToken(name) });
     }
     if (req.method === "POST" && url === "/api/pair/new") {
@@ -338,8 +354,8 @@ const server = http.createServer(async (req, res) => {
       const id = new URL(req.url, "http://x").searchParams.get("id") || "";
       const c = claims.get(id);
       if (!c || c.exp < Date.now()) return send(res, 200, { ok: true, state: "expired" });
-      if (c.state === "approved") { claims.delete(id); claimPub.delete(c.pub); return send(res, 200, { ok: true, state: "approved", token: c.token, name: c.name }); }
-      return send(res, 200, { ok: true, state: c.state, online: mc.has(c.name) });
+      if (c.state === "approved") { claims.delete(id); claimPub.delete(c.pub); return send(res, 200, { ok: true, state: "approved", token: c.token, name: c.real || c.name }); }
+      return send(res, 200, { ok: true, state: c.state, online: !!onlineKey(c.key) });
     }
     if (req.method === "GET" && url === "/api/pair/status") {
       const id = new URL(req.url, "http://x").searchParams.get("id") || "";
@@ -432,6 +448,10 @@ setInterval(() => {
     c.alive = false; c.ws.ping();
   }
   tickCalls();
+  const t = Date.now();
+  for (const [c, e] of codes) if (e.exp < t) { codes.delete(c); if ((codeByName.get(e.name) || {}).code === c) codeByName.delete(e.name); }
+  for (const [n, at] of recent) if (t - at > 10 * 60 * 1000) recent.delete(n);
+  for (const [k, at] of claimBlock) if (at < t) claimBlock.delete(k);
   if (SIM) recompute();
 }, 20000);
 if (SIM) setInterval(() => { tickCalls(); recompute(); }, 250);
