@@ -262,12 +262,21 @@ ul{list-style:none;margin:0;padding:0}
       <a href="#" id="unlink" data-t="unlink"></a>
     </div>
   </section>
+  <details class="card" id="dbgBox" style="margin-top:12px"><summary style="cursor:pointer;color:var(--mute);font-size:13px">ตรวจปัญหา (ถ้าเชื่อมไม่ได้ กดดูแล้วแคปหน้าจอส่งแอดมิน)</summary><pre id="dbg" style="white-space:pre-wrap;word-break:break-all;font-size:11px;color:var(--mute);margin:10px 0 0;user-select:text"></pre></details>
 </main>
 <div id="toast"></div>
 
 <script>
 "use strict";
 const $ = (s) => document.querySelector(s);
+const DBG = [];
+function dbg(m) {
+  const t = new Date().toTimeString().slice(0, 8);
+  DBG.push(t + " " + String(m)); if (DBG.length > 40) DBG.shift();
+  const e = document.getElementById("dbg"); if (e) e.textContent = DBG.join("\n");
+}
+window.addEventListener("error", (e) => dbg("JS error: " + (e.message || e)));
+window.addEventListener("unhandledrejection", (e) => dbg("Promise error: " + ((e.reason && (e.reason.name + ": " + e.reason.message)) || e.reason)));
 const NATIVE = typeof window.ZV !== "undefined"; // เปิดในแอป Android
 
 /* ---------- ข้อความและธีม (แอดมินแก้ได้ที่ config.json) ---------- */
@@ -451,6 +460,8 @@ $("#claimBtn").onclick = async () => {
   const name = $("#claimName").value.trim(); $("#claimErr").textContent = "";
   if (!name) { $("#claimErr").textContent = T("errName"); return; }
   $("#claimBtn").disabled = true;
+  if (!NATIVE) web.unlock();
+  dbg("claim: ขอเชื่อมชื่อ " + name);
   try {
     const r = await fetch(API() + "/api/claim/new", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name }) });
     const j = await r.json().catch(() => ({}));
@@ -468,13 +479,15 @@ $("#linkBtn").onclick = async () => {
   if (!simMode && code.length !== 6) { $("#linkErr").textContent = T("errCode"); return; }
   $("#linkBtn").disabled = true; $("#linkBtn").textContent = T("linkBusy");
   if (NATIVE) { ZV.link(code); return; }
+  web.unlock(); dbg("link: ส่งรหัส " + code);
   try {
     const body = simMode ? { sim: $("#simName").value } : { code };
     const r = await fetch("/api/link", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const j = await r.json().catch(() => ({}));
+    dbg("link: ตอบกลับ HTTP " + r.status + " " + JSON.stringify({ ok: j.ok, error: j.error, name: j.name }));
     if (!j.ok) throw new Error(j.error || T("errServer"));
     web.saveLink(j.token, j.name);
-  } catch (e) { $("#linkErr").textContent = e.message || T("errServer"); }
+  } catch (e) { dbg("link: ล้มเหลว " + e); $("#linkErr").textContent = e.message || T("errServer"); }
   $("#linkBtn").disabled = false; $("#linkBtn").textContent = T("linkBtn");
 };
 
@@ -685,6 +698,7 @@ const web = (() => {
     try { if (keepEl) keepEl.pause(); } catch {}
     if (ws) { ws.onclose = null; try { ws.close(); } catch {} ws = null; }
     if (stream) stream.getTracks().forEach((t) => t.stop());
+    if (primed) { primed.then((st) => st && st.getTracks().forEach((t) => t.stop())); primed = null; }
     if (ctx) { try { ctx.close(); } catch {} ctx = null; }
     stream = null; track = null; wnode = null; snode = null; workletReady = false; voices.clear();
     Object.assign(S, { running: false, conn: "idle", online: false, speaking: false, hear: [], needTap: false, micWarn: false, level: 0 });
@@ -692,17 +706,33 @@ const web = (() => {
   }
   async function getWake() { try { if (navigator.wakeLock && !document.hidden) wake = await navigator.wakeLock.request("screen"); } catch {} }
 
+  let primed = null;
+  function ensureCtx() {
+    if (ctx) return;
+    ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
+    master = ctx.createGain(); master.connect(ctx.destination);
+    ctx.onstatechange = () => { dbg("audio: " + (ctx && ctx.state)); S.needTap = ctx && ctx.state !== "running"; maybeReady(); render(); };
+  }
+  // เรียกตอนผู้ใช้แตะปุ่ม (iOS/Safari ต้องเปิดเสียงและขอไมค์ภายในการแตะเท่านั้น ไม่งั้นจะเงียบ/ไม่ขึ้นขออนุญาตไมค์)
+  function unlock() {
+    try {
+      ensureCtx(); ctx.resume().catch(() => {});
+      if (!primed && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        primed = navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: S.ns > 0, autoGainControl: true, channelCount: 1 } })
+          .then((st) => { dbg("mic: อนุญาตแล้ว"); return st; })
+          .catch((e) => { dbg("mic: ขอไม่ได้ " + e.name + " " + e.message); return null; });
+      }
+    } catch (e) { dbg("unlock error: " + e); }
+  }
   async function start() {
     if (started) return;
     started = true; S.running = true; S.conn = "connecting"; S.needTap = false; render();
     try { if (navigator.audioSession) navigator.audioSession.type = "play-and-record"; } catch {}
-    ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
-    master = ctx.createGain(); master.connect(ctx.destination);
-    ctx.onstatechange = () => { S.needTap = ctx && ctx.state !== "running"; maybeReady(); render(); };
+    ensureCtx();
     ctx.resume().catch(() => {});
     startKeepAlive();
     try { await attachMic(); }
-    catch { micOK = false; S.hintText = T("hintNoMic"); }
+    catch (e) { micOK = false; dbg("mic: ใช้ไม่ได้ " + (e && e.name) + " " + (e && e.message)); S.hintText = T("hintNoMic"); }
     S.needTap = ctx.state !== "running";
     getWake(); render(); connect();
   }
@@ -716,14 +746,41 @@ const web = (() => {
   async function attachMic() {
     if (stream) stream.getTracks().forEach((t) => t.stop());
     try { snode && snode.disconnect(); } catch {}
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: S.ns > 0, autoGainControl: true, channelCount: 1 } });
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { dbg("mic: เบราว์เซอร์นี้ไม่รองรับไมค์ (ต้องเปิดผ่าน https)"); throw new Error("no mediaDevices"); }
+    if (primed) { stream = await primed; primed = null; }
+    if (!stream || stream.getAudioTracks().every((t) => t.readyState === "ended")) {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: S.ns > 0, autoGainControl: true, channelCount: 1 } });
+    }
     if (!workletReady) {
-      const url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
-      await ctx.audioWorklet.addModule(url);
-      wnode = new AudioWorkletNode(ctx, "pcm16", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+      let ok = false;
+      if (ctx.audioWorklet && window.AudioWorkletNode) {
+        try {
+          const url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
+          await ctx.audioWorklet.addModule(url);
+          wnode = new AudioWorkletNode(ctx, "pcm16", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+          wnode.port.onmessage = onMic; ok = true; dbg("mic: ใช้ AudioWorklet");
+        } catch (e) { dbg("AudioWorklet ใช้ไม่ได้ (" + e + ") ใช้โหมดสำรอง"); }
+      }
+      if (!ok) {
+        // โหมดสำรองสำหรับ iOS/เบราว์เซอร์เก่าที่ไม่มี AudioWorklet
+        const sp = ctx.createScriptProcessor(1024, 1, 1);
+        const r = ctx.sampleRate / 16000; let ph = 0, acc = 0, cnt = 0, o = new Int16Array(320), n = 0, sq = 0;
+        sp.onaudioprocess = (ev) => {
+          const c = ev.inputBuffer.getChannelData(0);
+          for (let k = 0; k < c.length; k++) {
+            acc += c[k]; cnt++; ph += 1;
+            if (ph >= r) {
+              ph -= r; let v = acc / cnt; acc = 0; cnt = 0;
+              v = v > 1 ? 1 : v < -1 ? -1 : v; sq += v * v; o[n++] = v < 0 ? v * 32768 : v * 32767;
+              if (n === 320) { const rms = Math.sqrt(sq / 320); const buf = o.buffer; o = new Int16Array(320); n = 0; sq = 0; onMic({ data: { pcm: buf, rms } }); }
+            }
+          }
+        };
+        wnode = sp; dbg("mic: ใช้ ScriptProcessor (โหมดสำรอง)");
+      }
       const mute = ctx.createGain(); mute.gain.value = 0;
       wnode.connect(mute); mute.connect(ctx.destination);
-      wnode.port.onmessage = onMic; workletReady = true;
+      workletReady = true;
     }
     snode = ctx.createMediaStreamSource(stream); snode.connect(wnode);
     track = stream.getAudioTracks()[0];
@@ -767,10 +824,13 @@ const web = (() => {
     if (!token) return;
     ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
     ws.binaryType = "arraybuffer";
-    ws.onopen = () => ws.send(JSON.stringify({ t: "auth", token }));
+    dbg("ws: กำลังเชื่อม " + location.host);
+    ws.onopen = () => { dbg("ws: เปิดแล้ว"); ws.send(JSON.stringify({ t: "auth", token })); };
+    ws.onerror = () => dbg("ws: error (เชื่อมเซิร์ฟเวอร์เสียงไม่ได้)");
     ws.onmessage = (e) => (typeof e.data === "string" ? onText(JSON.parse(e.data)) : onVoice(e.data));
     ws.onclose = (e) => {
       helloOK = false; readySent = false; S.online = false;
+      dbg("ws: ปิด code=" + e.code + " " + (e.reason || ""));
       if (e.code === 4002) { unlink(); toast(T("toastTokenBad")); return; }
       if (e.code === 4001) { S.conn = "idle"; S.running = false; started = false; render(); toast(T("toastReplaced")); return; }
       S.conn = "reconnecting"; render();
@@ -782,7 +842,7 @@ const web = (() => {
   }
   function onText(m) {
     if (m.t === "hello") {
-      helloOK = true; S.name = m.name; localStorage.setItem("vc_name", m.name); if (m.max) S.max = m.max;
+      helloOK = true; dbg("ws: ยืนยันตัวตนแล้ว ชื่อ=" + m.name); S.name = m.name; localStorage.setItem("vc_name", m.name); if (m.max) S.max = m.max;
       if (m.sim) { simMode = true; $("#sim").classList.remove("hide"); }
       maybeReady(); render();
     } else if (m.t === "mix") {
@@ -879,7 +939,7 @@ const web = (() => {
       if (granted) start();
     }
   }
-  return { saveLink, unlink, startOrResume, recoverMic, sendSet, setNs, setEcho, setListen, hangup, boot, get track() { return track; } };
+  return { unlock, saveLink, unlink, startOrResume, recoverMic, sendSet, setNs, setEcho, setListen, hangup, boot, get track() { return track; } };
 })();
 
 /* ---------- เริ่มต้น ---------- */

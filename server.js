@@ -220,8 +220,10 @@ function recompute() {
       const near = ps.range * 0.25;
       const baseVol = dist <= near ? 1 : 1 - (dist - near) / (ps.range - near);
       // มีกำแพง/บล็อกทึบกั้น: เสียงเล็ดลอดมาเบาๆ (oc 0..1 = จำนวนบล็อกที่กั้น/5) ฝั่งผู้ฟังจะทำให้เสียงอู้ตามด้วย
-      const oc = Math.min(1, ((occMap.get(occKey(s.name, l.name)) || { n: 0 }).n) / 5);
-      const vol = baseVol * (1 - 0.7 * oc);
+      // กำแพง 1 ชั้น = เบาลงชัดเจน (ประมาณครึ่งหนึ่ง + อู้) 2 ชั้น = เบามาก 3 ชั้นขึ้นไป = แทบไม่ได้ยิน
+      const wallN = (occMap.get(occKey(s.name, l.name)) || { n: 0 }).n;
+      const oc = wallN <= 0 ? 0 : wallN === 1 ? 0.6 : wallN === 2 ? 0.85 : 1;
+      const vol = baseVol * (1 - 0.85 * oc);
       // pan: ซ้าย -1 .. ขวา +1 ตามทิศที่ผู้ฟังหันหน้า (yaw ของ MC: 0 = หัน +Z)
       const yaw = (pl.yaw * Math.PI) / 180;
       const hd = Math.hypot(dx, dz);
