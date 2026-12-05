@@ -15,6 +15,9 @@ const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.API_KEY || "";
 const SIM = process.env.SIM === "1"; // โหมดทดสอบโดยไม่ต้องเปิดเกม
 // ระยะเสียงสูงสุด (บล็อก) ที่ผู้เล่นตั้งได้ แอดมินปรับได้ด้วยตัวแปร MAX_RANGE (ค่าเริ่มต้น 30)
+// กำแพง: ทึบกี่บล็อกถึงไม่ได้ยินเลย (ค่าเริ่มต้น 2) / เสียงที่เล็ดลอดผ่านกำแพง 1 บล็อกเหลือกี่เท่า (ค่าเริ่มต้น 0.2)
+const WALL_BLOCK_AT = Math.max(1, Math.round(Number(process.env.WALL_BLOCK_AT) || 2));
+const WALL_THROUGH_VOL = Math.min(1, Math.max(0, Number(process.env.WALL_THROUGH_VOL) || 0.2));
 const MAX_RANGE = Math.min(500, Math.max(5, Math.round(Number(process.env.MAX_RANGE) || 30)));
 const SECRET = process.env.TOKEN_SECRET || crypto.createHash("sha256").update("vc:" + API_KEY).digest("hex");
 // ไฟล์ทั้งหมดอยู่ในโฟลเดอร์เดียวกัน (อัปโหลดง่ายบนมือถือ) เสิร์ฟเฉพาะ 2 ไฟล์นี้เท่านั้น
@@ -33,6 +36,7 @@ const codes = new Map(); // code -> {name, exp}
 const codeByName = new Map(); // name -> {code, exp} (ใช้รหัสเดิมซ้ำได้ถ้าเข้าเกมใหม่ภายในเวลา)
 const recent = new Map(); // name -> เวลาที่แอดออนส่งข้อมูลผู้เล่นคนนี้ล่าสุด (กันกรณีซิงก์ขาดช่วงสั้นๆ)
 const RECENT_MS = 120 * 1000;
+let lastSync = 0; // เวลาที่เซิร์ฟเวอร์เกมส่งข้อมูลมาล่าสุด
 const pendingApply = {}; // name -> {mic,deaf,range,gain,agc}
 const calls = new Map(); // id -> {id,a,b,st:"ringing"|"active",t}
 const callOf = new Map(); // name -> call
@@ -219,11 +223,11 @@ function recompute() {
       if (dist > ps.range) continue;
       const near = ps.range * 0.25;
       const baseVol = dist <= near ? 1 : 1 - (dist - near) / (ps.range - near);
-      // มีกำแพง/บล็อกทึบกั้น: เสียงเล็ดลอดมาเบาๆ (oc 0..1 = จำนวนบล็อกที่กั้น/5) ฝั่งผู้ฟังจะทำให้เสียงอู้ตามด้วย
-      // กำแพง 1 ชั้น = เบาลงชัดเจน (ประมาณครึ่งหนึ่ง + อู้) 2 ชั้น = เบามาก 3 ชั้นขึ้นไป = แทบไม่ได้ยิน
+      // กำแพงทึบกั้น: 1 บล็อก = ได้ยินเบาๆ และอู้ / ตั้งแต่ WALL_BLOCK_AT บล็อกขึ้นไป = ไม่ได้ยินเลย (เหมือนอยู่ไกลกัน)
       const wallN = (occMap.get(occKey(s.name, l.name)) || { n: 0 }).n;
-      const oc = wallN <= 0 ? 0 : wallN === 1 ? 0.6 : wallN === 2 ? 0.85 : 1;
-      const vol = baseVol * (1 - 0.85 * oc);
+      if (wallN >= WALL_BLOCK_AT) continue;
+      const oc = wallN <= 0 ? 0 : 0.85;
+      const vol = wallN <= 0 ? baseVol : baseVol * WALL_THROUGH_VOL;
       // pan: ซ้าย -1 .. ขวา +1 ตามทิศที่ผู้ฟังหันหน้า (yaw ของ MC: 0 = หัน +Z)
       const yaw = (pl.yaw * Math.PI) / 180;
       const hd = Math.hypot(dx, dz);
@@ -293,6 +297,7 @@ const server = http.createServer(async (req, res) => {
         if (!p || typeof p.n !== "string") continue;
         seen.add(p.n);
         recent.set(p.n, now);
+        lastSync = now;
         const old = mc.get(p.n) || {};
         mc.set(p.n, {
           ...old,
@@ -325,7 +330,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true, p: out, apply, max: MAX_RANGE });
     }
     if (req.method === "POST" && url === "/api/link") {
-      if (limited(ipOf(req))) return send(res, 429, { ok: false, error: "ลองบ่อยเกินไป รอสักครู่" });
+      if (limited(ipOf(req), 120)) return send(res, 429, { ok: false, error: "ลองบ่อยเกินไป รอสักครู่" });
       const data = await body(req);
       if (SIM && typeof data.sim === "string" && data.sim.trim()) {
         const name = data.sim.trim().slice(0, 32);
@@ -333,21 +338,25 @@ const server = http.createServer(async (req, res) => {
       }
       const code = String(data.code || "").replace(/\D/g, "");
       const ent = codes.get(code);
-      if (!ent || ent.exp < Date.now()) return send(res, 404, { ok: false, error: "ไม่พบรหัสนี้ หรือรหัสหมดอายุ ให้ดูรหัสใหม่จากข้อความในเกม (บนจอ/แถบด้านล่าง) แล้วลองอีกครั้ง" });
+      if (!ent || ent.exp < Date.now()) {
+        if (Date.now() - lastSync > 20000) return send(res, 404, { ok: false, error: "เซิร์ฟเวอร์เสียงตัวนี้ไม่ได้รับข้อมูลจากเกมเลย คุณอาจเปิดเว็บผิดลิงก์ ให้เปิดลิงก์ที่ขึ้นข้างรหัสในเกมแทน (เช่น mc-voice-1.onrender.com)" });
+        return send(res, 404, { ok: false, error: "ไม่พบรหัสนี้ หรือรหัสหมดอายุ ให้ดูรหัสใหม่จากข้อความในเกม (บนจอ/แถบด้านล่าง) แล้วลองอีกครั้ง" });
+      }
       const name = ent.name;
       if (!mc.has(name) && Date.now() - (recent.get(name) || 0) > RECENT_MS) return send(res, 404, { ok: false, error: "รหัสถูกต้อง แต่ตอนนี้ไม่พบคุณในเกม (ต้องอยู่ในเซิร์ฟเวอร์ระหว่างกรอกรหัส) เข้าเกมแล้วลองใหม่" });
       dropCode(name);
       return send(res, 200, { ok: true, name, token: makeToken(name) });
     }
     if (req.method === "POST" && url === "/api/pair/new") {
-      if (limited("pair:" + ipOf(req), 12)) return send(res, 429, { ok: false, error: "ลองบ่อยเกินไป รอสักครู่" });
+      if (limited("pair:" + ipOf(req), 120)) return send(res, 429, { ok: false, error: "ลองบ่อยเกินไป รอสักครู่" });
       const np = newPair();
       return np ? send(res, 200, { ok: true, ...np }) : send(res, 503, { ok: false, error: "ระบบไม่ว่าง ลองใหม่อีกครั้ง" });
     }
     if (req.method === "POST" && url === "/api/claim/new") {
-      if (limited("claim:" + ipOf(req), 8)) return send(res, 429, { ok: false, error: "ลองบ่อยเกินไป รอสักครู่" });
+      if (limited("claimip:" + ipOf(req), 300)) return send(res, 429, { ok: false, error: "ลองบ่อยเกินไป รอสักครู่" });
       const data = await body(req);
       const name = cleanName(data.name);
+      if (name && limited("claimname:" + normName(name), 8)) return send(res, 429, { ok: false, error: "ขอเชื่อมบ่อยเกินไป รอสักครู่แล้วลองใหม่" });
       if (!name) return send(res, 400, { ok: false, error: "ใส่ชื่อ Xbox (ชื่อในเกม) ให้ถูกต้อง" });
       const r = newClaim(name);
       return r.error ? send(res, 429, { ok: false, error: r.error }) : send(res, 200, { ok: true, id: r.id });
@@ -402,9 +411,10 @@ wss.on("connection", (ws, req) => {
     let m;
     try { m = JSON.parse(data.toString()); } catch { return; }
     if (m.t === "auth") {
-      if (limited("ws:" + ipOf(req), 60)) return ws.close(4003, "rate");
+      if (limited("ws:" + ipOf(req), 1500)) return ws.close(4003, "rate"); // กันถล่มเท่านั้น (หลายคนใช้ IP เดียวกันได้)
       const name = readToken(m.token);
       if (!name) return ws.close(4002, "bad token");
+      if (limited("wsn:" + name, 40)) return ws.close(4003, "rate"); // จำกัดตามผู้เล่นแต่ละคน
       const old = byName.get(name);
       if (old && old !== c) old.ws.close(4001, "replaced");
       c.name = name; c.id = nextId++; if (nextId > 65000) nextId = 1;
@@ -454,6 +464,7 @@ setInterval(() => {
   for (const [c, e] of codes) if (e.exp < t) { codes.delete(c); if ((codeByName.get(e.name) || {}).code === c) codeByName.delete(e.name); }
   for (const [n, at] of recent) if (t - at > 10 * 60 * 1000) recent.delete(n);
   for (const [k, at] of claimBlock) if (at < t) claimBlock.delete(k);
+  for (const [k, h] of hits) if (!h.length || t - h[h.length - 1] > 120000) hits.delete(k);
   if (SIM) recompute();
 }, 20000);
 if (SIM) setInterval(() => { tickCalls(); recompute(); }, 250);
