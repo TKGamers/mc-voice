@@ -31,6 +31,75 @@ if (!API_KEY || API_KEY.length < 12) {
 /* ---------- state ---------- */
 const mc = new Map(); // name -> {x,y,z,d,yaw,mic,deaf,range,seen,sim?,code?,codeExp?}
 const clients = new Set(); // {ws,id,name,ready,hear,audience,lastVoice}
+
+/* EG-BEGIN ---------- ตัวกันเสียงสะท้อน/เสียงรั่วเข้าไมค์ (ทำที่เซิร์ฟเวอร์ ใช้ได้กับทุกแอป/ทุกเครื่อง) ----------
+ * หลักการ: เสียงที่ "ก๊อปปี้" มาจากอีกคน (ลำโพงของเครื่องหนึ่งดังเข้าไมค์ / คนนั่งห้องเดียวกันพูดเข้าไมค์กัน)
+ * จะมีจังหวะดัง-เบาเหมือนต้นฉบับ แต่มาถึงเซิร์ฟเวอร์ "ช้ากว่าและ/หรือเบากว่า"
+ * เซิร์ฟเวอร์เทียบจังหวะเสียงของแต่ละคนกับคนที่กำลังพูดและได้ยินกันอยู่ ถ้าเหมือนมาก = ตัวก๊อป -> ไม่ส่งต่อเฉพาะช่วงนั้น
+ * ปิดได้ด้วย ECHO_GUARD=0 / ปรับความไวด้วย ECHO_CORR (ค่าเริ่มต้น 0.85 ยิ่งต่ำยิ่งตัดเสียงสะท้อนมาก แต่เสี่ยงตัดคนที่พูดซ้อนกันจริง) */
+const EG_ON = process.env.ECHO_GUARD !== "0";
+const EG_CORR = Math.min(0.99, Math.max(0.5, Number(process.env.ECHO_CORR) || 0.85));
+// 1 ช่อง = 20ms (1 เฟรมเสียง) ใช้ "นาฬิกาเสมือน" ของแต่ละคนแทนเวลาที่เฟรมมาถึง เพื่อไม่ให้เน็ตสะดุดทำให้จังหวะเพี้ยน
+const EG_N = 128, EG_W = 60, EG_MAXLAG = 30, EG_SLOT_MS = 20; // ดูย้อนหลัง 1.2 วินาที เทียบกับเสียงของคนอื่นที่ย้อนไปได้ 0.6 วินาที
+let egDrops = 0;
+function egNew() { return { env: new Float32Array(EG_N), stamp: new Float64Array(EG_N).fill(-1), score: 0, until: 0 }; }
+function egSet(eg, slot, r) { const i = slot % EG_N; if (eg.stamp[i] !== slot) { eg.stamp[i] = slot; eg.env[i] = r; } else if (r > eg.env[i]) eg.env[i] = r; }
+function egGet(eg, slot) { const i = ((slot % EG_N) + EG_N) % EG_N; return eg.stamp[i] === slot ? eg.env[i] : 0; }
+function egSm(e, t) { return (egGet(e, t) + 2 * egGet(e, t - 1) + 3 * egGet(e, t - 2) + 2 * egGet(e, t - 3) + egGet(e, t - 4)) / 9; } // ทำให้เรียบ ทนเน็ตสะดุดเล็กน้อย
+function egCorr(ex, ey, t, L) {
+  // เทียบ "รายละเอียดจังหวะ" (การขึ้น-ลงของระดับเสียง) ไม่ใช่แค่ช่วงที่พูดพร้อมกัน จะได้ไม่ตัดคนที่พูดซ้อนกันจริงๆ
+  let mx = 0, my = 0, sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+  for (let k = 0; k < EG_W; k++) {
+    const x0 = egSm(ex, t - k), x1 = egSm(ex, t - k - 3), y0 = egSm(ey, t - k - L), y1 = egSm(ey, t - k - L - 3);
+    mx += x0; my += y0;
+    const a = x0 - x1, b = y0 - y1;
+    sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b;
+  }
+  const n = EG_W, va = saa - (sa * sa) / n, vb = sbb - (sb * sb) / n;
+  mx /= n; my /= n;
+  if (va <= 1e-8 || vb <= 1e-8 || mx < 0.002 || my < 0.002) return { c: 0, mx, my };
+  return { c: (sab - (sa * sb) / n) / Math.sqrt(va * vb), mx, my };
+}
+/** บันทึกระดับเสียงของเฟรมนี้ลงไทม์ไลน์ของผู้ส่ง คืนค่าหมายเลขช่องเวลา */
+function egPush(X, now, r) {
+  const eg = X.eg;
+  if (!eg.vt) eg.vt = now;
+  else {
+    const d = now - (eg.vt + EG_SLOT_MS);     // มาช้ากว่าจังหวะปกติเท่าไร
+    if (d > 40) eg.vt = now;                  // ช่วงเงียบจริง (เว้นเกิน ~60ms): ยึดเวลาจริง
+    else eg.vt += EG_SLOT_MS + Math.max(-40, d) * 0.1; // ต่อเนื่อง: เดินทีละ 20ms ปรับเข้าหาเวลาจริงช้าๆ ทนเน็ตกระตุก
+  }
+  eg.last = now;
+  const slot = Math.floor(eg.vt / EG_SLOT_MS);
+  egSet(eg, slot, r);
+  return slot;
+}
+function pcmRms(buf) {
+  const n = buf.length >> 1; let s = 0;
+  for (let i = 0; i < n; i++) { const v = buf.readInt16LE(i * 2); s += v * v; }
+  return n ? Math.sqrt(s / n) / 32768 : 0;
+}
+/** true = เฟรมนี้เป็นตัวก๊อป ไม่ควรส่งต่อ */
+function egShouldDrop(X, slot, now) {
+  const eg = X.eg;
+  eg.n = (eg.n || 0) + 1;
+  if (eg.n % 3 === 0) { // ตรวจทุก ~60ms พอ (ประหยัด CPU)
+    let best = 0, bestL = -1, bx = 0, by = 0;
+    for (const Y of clients) {
+      if (Y === X || !Y.eg || !Y.ready || now - Y.lastVoice > 700 || !Y.audience.includes(X)) continue;
+      for (let L = 0; L <= EG_MAXLAG; L++) {
+        const r = egCorr(eg, Y.eg, slot, L);
+        if (r.c > best) { best = r.c; bestL = L; bx = r.mx; by = r.my; }
+      }
+    }
+    const hit = best >= EG_CORR && (bestL >= 3 || bx < by * 0.95); // ช้ากว่าต้นฉบับ (>=60ms) หรือเวลาใกล้เคียงกันแต่เบากว่า = ตัวก๊อป
+    eg.score = hit ? Math.min(4, eg.score + 1) : Math.max(0, eg.score - 1);
+    if (eg.score >= 2) eg.until = now + 300; else if (eg.score === 0) eg.until = 0;
+  }
+  return now < eg.until;
+}
+/* EG-END */
+
 const byName = new Map();
 const codes = new Map(); // code -> {name, exp}
 const codeByName = new Map(); // name -> {code, exp} (ใช้รหัสเดิมซ้ำได้ถ้าเข้าเกมใหม่ภายในเวลา)
@@ -402,6 +471,11 @@ wss.on("connection", (ws, req) => {
       const ps = mc.get(c.name);
       if (!ps || !ps.mic || ps.deaf) return;
       c.lastVoice = Date.now();
+      if (EG_ON) {
+        if (!c.eg) c.eg = egNew();
+        const slot = egPush(c, c.lastVoice, pcmRms(data));
+        if (egShouldDrop(c, slot, c.lastVoice)) { egDrops++; return; }
+      }
       const out = Buffer.allocUnsafe(2 + data.length);
       out.writeUInt16BE(c.id, 0);
       data.copy(out, 2);
@@ -464,6 +538,7 @@ setInterval(() => {
   for (const [c, e] of codes) if (e.exp < t) { codes.delete(c); if ((codeByName.get(e.name) || {}).code === c) codeByName.delete(e.name); }
   for (const [n, at] of recent) if (t - at > 10 * 60 * 1000) recent.delete(n);
   for (const [k, at] of claimBlock) if (at < t) claimBlock.delete(k);
+  if (egDrops) { console.log("[echo-guard] ตัดเฟรมเสียงสะท้อน/เสียงรั่ว " + egDrops + " เฟรมใน 20 วินาทีที่ผ่านมา"); egDrops = 0; }
   for (const [k, h] of hits) if (!h.length || t - h[h.length - 1] > 120000) hits.delete(k);
   if (SIM) recompute();
 }, 20000);
