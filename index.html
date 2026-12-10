@@ -608,15 +608,16 @@ class Denoiser {
 class MicProcessor {
   constructor() { this.level = 0; this.agcGain = 1; this.prevTotal = 1; this.manual = 1; }
   setManual(g) { this.manual = Math.max(0.25, Math.min(4, g)); }
-  process(x, agcOn) { // x: Int16Array (แก้ในที่เดิม)
+  process(x, agcOn, farBusy) { // x: Int16Array (แก้ในที่เดิม) farBusy = มีเสียงคนอื่นดังออกลำโพงอยู่
     const n = x.length; let sq = 0;
     for (let i = 0; i < n; i++) { const f = x[i] / 32768; sq += f * f; }
     const rms = Math.sqrt(sq / Math.max(1, n));
     if (agcOn) {
       if (rms > 0.004) {
         this.level = this.level === 0 ? rms : 0.9 * this.level + 0.1 * rms;
-        const desired = Math.max(0.5, Math.min(12, 0.10 / this.level));
-        if (desired < this.agcGain) this.agcGain += (desired - this.agcGain) * 0.3; else this.agcGain += (desired - this.agcGain) * 0.03;
+        // เดิมเร่งได้ถึง 12 เท่า ทำให้เสียงสะท้อนเบาๆ ที่หลุดตัวกันสะท้อนถูกขยายกลับไปดังเท่าเสียงจริง -> จำกัด 5 เท่า และไม่เร่งขึ้นระหว่างคนอื่นกำลังพูด
+        const desired = Math.max(0.5, Math.min(5, 0.10 / this.level));
+        if (desired < this.agcGain) this.agcGain += (desired - this.agcGain) * 0.3; else if (!farBusy) this.agcGain += (desired - this.agcGain) * 0.03;
       }
     } else this.agcGain += (1 - this.agcGain) * 0.1;
     const total = this.agcGain * this.manual;
@@ -657,6 +658,40 @@ class DrownFx {
 }
 
 
+/* ตัวบีบอัดเสียง IMA-ADPCM (ตรงกับฝั่งเซิร์ฟเวอร์) */
+const ADPCM_STEP = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+const ADPCM_IDX = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
+function adpcmEnc(pcm, st) {
+  const n = pcm.length, out = new Uint8Array(4 + ((n + 1) >> 1));
+  let pred = pcm[0], idx = st.idx | 0;
+  out[0] = pred & 255; out[1] = (pred >> 8) & 255; out[2] = idx; out[3] = 0;
+  for (let i = 0; i < n; i++) {
+    let step = ADPCM_STEP[idx], diff = pcm[i] - pred, code = 0;
+    if (diff < 0) { code = 8; diff = -diff; }
+    let dq = step >> 3;
+    if (diff >= step) { code |= 4; diff -= step; dq += step; }
+    step >>= 1; if (diff >= step) { code |= 2; diff -= step; dq += step; }
+    step >>= 1; if (diff >= step) { code |= 1; dq += step; }
+    pred += code & 8 ? -dq : dq; if (pred > 32767) pred = 32767; else if (pred < -32768) pred = -32768;
+    idx += ADPCM_IDX[code]; if (idx < 0) idx = 0; else if (idx > 88) idx = 88;
+    if (i & 1) out[4 + (i >> 1)] |= code << 4; else out[4 + (i >> 1)] = code;
+  }
+  st.idx = idx; return out;
+}
+function adpcmDec(u8) {
+  const n = (u8.length - 4) * 2, out = new Int16Array(n);
+  let pred = (u8[0] | (u8[1] << 8)) << 16 >> 16, idx = Math.min(88, u8[2]);
+  for (let i = 0; i < n; i++) {
+    const code = i & 1 ? u8[4 + (i >> 1)] >> 4 : u8[4 + (i >> 1)] & 15;
+    const step = ADPCM_STEP[idx]; let dq = step >> 3;
+    if (code & 4) dq += step; if (code & 2) dq += step >> 1; if (code & 1) dq += step >> 2;
+    pred += code & 8 ? -dq : dq; if (pred > 32767) pred = 32767; else if (pred < -32768) pred = -32768;
+    idx += ADPCM_IDX[code]; if (idx < 0) idx = 0; else if (idx > 88) idx = 88;
+    out[i] = pred;
+  }
+  return out;
+}
+
 /* ================== โหมดเว็บเบราว์เซอร์ ================== */
 const web = (() => {
   let token = localStorage.getItem("vc_token");
@@ -667,6 +702,7 @@ const web = (() => {
   if (token) { S.linked = true; S.name = localStorage.getItem("vc_name") || ""; }
   { const n = localStorage.getItem("vc_ns"), e = localStorage.getItem("vc_echo"); if (n !== null) S.ns = +n; if (e) S.echo = e; }
   let dn = null, farLevel = 0, sentN = 0, recvN = 0, diagMic = 0;
+  let codec = "pcm"; const encSt = { idx: 0 }; let lastResumeTry = 0;
   setInterval(() => { S.diag = { sent: sentN, recv: recvN, mic: diagMic, mode: "web", duck: S.echo !== "off" }; sentN = 0; recvN = 0; if (started) render(); }, 1000);
   const mp = new MicProcessor();
   const dfx = new DrownFx();
@@ -809,15 +845,17 @@ const web = (() => {
     const rms = Math.sqrt(q / pcm.length);
     farLevel *= 0.97;
     const rmsV = rms * S.gain; // ความไวปรับตามความดังไมค์ที่ตั้ง
-    const guard = S.echo !== "off" ? Math.min(farLevel * 0.3, 0.05) : 0; // ใช้ลำโพง: มีคนอื่นพูดดัง ไมค์ต้องดังกว่านี้ถึงจะส่ง
+    // กันเสียงสะท้อน: ขณะเสียงคนอื่นดังออกลำโพง ไมค์ต้องดังกว่าเกณฑ์นี้ถึงจะส่ง
+    // อัตโนมัติ = กันปานกลาง / โหมดโทรศัพท์ = เกือบเป็นวิทยุสื่อสาร (คนอื่นพูดอยู่ เราต้องพูดดังกว่าชัดๆ ถึงจะแทรกได้) ตัดเสียงวนได้แทบหมด
+    const guard = S.echo === "on" ? farLevel * 1.2 : S.echo !== "off" ? Math.min(farLevel * 0.6, 0.1) : 0;
     const thr = Math.max(0.004, floor * 3, guard);
     diagMic = Math.min(1, rms * 8);
     if (rmsV > thr) hang = now + 350; else floor = Math.max(0.0015, floor * 0.995 + rmsV * 0.005);
     const active = now < hang && S.mic && !S.deaf;
     setLevel(Math.min(1, rms * 8));
     if (active !== S.speaking) { S.speaking = active; render(); }
-    if (active) { mp.setManual(S.gain); mp.process(pcm, !!S.agc); if (S.uw) dfx.process(pcm); }
-    if (active && ws && ws.readyState === 1 && readySent) { ws.send(pcm.buffer); sentN++; }
+    if (active) { mp.setManual(S.gain); mp.process(pcm, !!S.agc, farLevel > 0.01); if (S.uw) dfx.process(pcm); }
+    if (active && ws && ws.readyState === 1 && readySent && ws.bufferedAmount < 32000) { ws.send(codec === "adpcm" ? adpcmEnc(pcm, encSt) : pcm.buffer); sentN++; }
   }
 
   function connect() {
@@ -825,7 +863,7 @@ const web = (() => {
     ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
     ws.binaryType = "arraybuffer";
     dbg("ws: กำลังเชื่อม " + location.host);
-    ws.onopen = () => { dbg("ws: เปิดแล้ว"); ws.send(JSON.stringify({ t: "auth", token })); };
+    ws.onopen = () => { dbg("ws: เปิดแล้ว"); ws.send(JSON.stringify({ t: "auth", token, codec: "adpcm" })); };
     ws.onerror = () => dbg("ws: error (เชื่อมเซิร์ฟเวอร์เสียงไม่ได้)");
     ws.onmessage = (e) => (typeof e.data === "string" ? onText(JSON.parse(e.data)) : onVoice(e.data));
     ws.onclose = (e) => {
@@ -842,7 +880,7 @@ const web = (() => {
   }
   function onText(m) {
     if (m.t === "hello") {
-      helloOK = true; dbg("ws: ยืนยันตัวตนแล้ว ชื่อ=" + m.name); S.name = m.name; localStorage.setItem("vc_name", m.name); if (m.max) S.max = m.max;
+      helloOK = true; codec = m.codec === "adpcm" ? "adpcm" : "pcm"; encSt.idx = 0; dbg("ws: ยืนยันตัวตนแล้ว ชื่อ=" + m.name + " codec=" + codec); S.name = m.name; localStorage.setItem("vc_name", m.name); if (m.max) S.max = m.max;
       if (m.sim) { simMode = true; $("#sim").classList.remove("hide"); }
       maybeReady(); render();
     } else if (m.t === "mix") {
@@ -880,17 +918,22 @@ const web = (() => {
     for (const id of Object.keys(m.v)) { const v = voiceFor(+id); v.g.gain.setTargetAtTime(m.v[id][0], t, 0.06); aim(v, m.v[id], t); }
   }
   function onVoice(buf) {
-    if (!ctx || ctx.state !== "running" || S.deaf || buf.byteLength < 4) return;
+    if (!ctx || S.deaf || buf.byteLength < 4) return;
+    if (ctx.state !== "running") {
+      // iOS พักเสียงเว็บ (interrupted) หลังสลับแอป/มีสายเข้า: พยายามเปิดใหม่เอง แทนที่จะทิ้งเสียงเงียบๆ ตลอดไป
+      const t = performance.now(); if (t - lastResumeTry > 1500) { lastResumeTry = t; ctx.resume().catch(() => {}); dbg("audio: ได้รับเสียงแต่ลำโพงถูกพัก (" + ctx.state + ") กำลังเปิดใหม่"); }
+      S.needTap = true; return;
+    }
     recvN++;
     const id = new DataView(buf).getUint16(0);
-    const pcm = new Int16Array(buf, 2, (buf.byteLength - 2) >> 1);
+    const pcm = codec === "adpcm" ? adpcmDec(new Uint8Array(buf, 2)) : new Int16Array(buf, 2, (buf.byteLength - 2) >> 1);
     const f = new Float32Array(pcm.length); let sq = 0; for (let i = 0; i < pcm.length; i++) { f[i] = pcm[i] / 32768; sq += f[i] * f[i]; }
     const v0 = voices.get(id); const lvl = Math.sqrt(sq / pcm.length) * (v0 ? v0.g.gain.value : 0); if (lvl > farLevel) farLevel = lvl;
     const ab = ctx.createBuffer(1, f.length, 16000); ab.copyToChannel(f, 0);
     const v = voiceFor(id), s = ctx.createBufferSource(); s.buffer = ab; s.connect(v.g);
     const now = ctx.currentTime;
-    if (v.next < now + 0.02) v.next = now + 0.09;
-    if (v.next - now > 0.6) return;
+    if (v.next < now + 0.02) v.next = now + 0.12; // บัฟเฟอร์กันเน็ตกระตุก 120ms
+    if (v.next - now > 0.5) v.next = now + 0.12; // ดีเลย์สะสมเกิน: ข้ามไปเล่นปัจจุบัน (เดิมทิ้งทุกแพ็กเก็ตจนเงียบ)
     s.start(v.next); v.next += ab.duration;
   }
   function sendSet(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: "set", ...o })); }

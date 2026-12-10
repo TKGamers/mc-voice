@@ -11,6 +11,42 @@ const path = require("path");
 const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
 
+/* ---------- ตัวบีบอัดเสียง IMA-ADPCM (เล็กลง 4 เท่าจาก PCM ดิบ ลดเน็ตที่ใช้ของคนฟัง) ---------- */
+const ADPCM_STEP = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+const ADPCM_IDX = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
+function adpcmEnc(pcm, st) {
+  const n = pcm.length, out = new Uint8Array(4 + ((n + 1) >> 1));
+  let pred = pcm[0], idx = st.idx | 0;
+  out[0] = pred & 255; out[1] = (pred >> 8) & 255; out[2] = idx; out[3] = 0;
+  for (let i = 0; i < n; i++) {
+    let step = ADPCM_STEP[idx], diff = pcm[i] - pred, code = 0;
+    if (diff < 0) { code = 8; diff = -diff; }
+    let dq = step >> 3;
+    if (diff >= step) { code |= 4; diff -= step; dq += step; }
+    step >>= 1; if (diff >= step) { code |= 2; diff -= step; dq += step; }
+    step >>= 1; if (diff >= step) { code |= 1; dq += step; }
+    pred += code & 8 ? -dq : dq; if (pred > 32767) pred = 32767; else if (pred < -32768) pred = -32768;
+    idx += ADPCM_IDX[code]; if (idx < 0) idx = 0; else if (idx > 88) idx = 88;
+    if (i & 1) out[4 + (i >> 1)] |= code << 4; else out[4 + (i >> 1)] = code;
+  }
+  st.idx = idx; return out;
+}
+function adpcmDec(u8) {
+  const n = (u8.length - 4) * 2, out = new Int16Array(n);
+  let pred = (u8[0] | (u8[1] << 8)) << 16 >> 16, idx = Math.min(88, u8[2]);
+  for (let i = 0; i < n; i++) {
+    const code = i & 1 ? u8[4 + (i >> 1)] >> 4 : u8[4 + (i >> 1)] & 15;
+    const step = ADPCM_STEP[idx]; let dq = step >> 3;
+    if (code & 4) dq += step; if (code & 2) dq += step >> 1; if (code & 1) dq += step >> 2;
+    pred += code & 8 ? -dq : dq; if (pred > 32767) pred = 32767; else if (pred < -32768) pred = -32768;
+    idx += ADPCM_IDX[code]; if (idx < 0) idx = 0; else if (idx > 88) idx = 88;
+    out[i] = pred;
+  }
+  return out;
+}
+// คิวส่งออกต่อคนฟัง: เกินนี้ (ไบต์) = เน็ตคนนั้นช้า ทิ้งเฉพาะเฟรมนี้ ไม่ให้ดีเลย์สะสมจนเงียบทั้งหมด
+const SEND_QUEUE_MAX = Math.max(8000, Number(process.env.SEND_QUEUE_MAX) || 48000);
+
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.API_KEY || "";
 const SIM = process.env.SIM === "1"; // โหมดทดสอบโดยไม่ต้องเปิดเกม
@@ -445,6 +481,17 @@ const server = http.createServer(async (req, res) => {
       pairs.delete(id); pairByCode.delete(p.code);
       return send(res, 200, { ok: true, linked: true, token: p.token, name: p.name });
     }
+    // หน้าตรวจปัญหาสำหรับแอดมิน: เปิด /api/stats?key=API_KEY ดูว่าใครส่ง/รับเสียงได้กี่แพ็กเก็ต และใครโดนทิ้งเพราะเน็ตช้า
+    if (req.method === "GET" && url === "/api/stats") {
+      const key = new URL(req.url, "http://x").searchParams.get("key") || req.headers["x-api-key"];
+      if (!API_KEY || key !== API_KEY) return send(res, 401, { ok: false });
+      const now = Date.now();
+      return send(res, 200, { ok: true, lastSyncAgoMs: now - lastSync, inGame: [...mc.keys()], clients: [...clients].map((x) => ({
+        name: x.name, ready: x.ready, codec: x.codec, online: !!(x.name && mc.has(x.name)), mic: (mc.get(x.name) || {}).mic, deaf: (mc.get(x.name) || {}).deaf, range: (mc.get(x.name) || {}).range,
+        sentPackets: x.inN, receivedPackets: x.outN, droppedSlowNet: x.dropN, echoGuardDropped: x.egN, queueBytes: x.ws.bufferedAmount,
+        hears: Object.keys(x.hear || {}).length, audience: x.audience.map((a) => a.name), connectedSec: Math.round((now - x.at) / 1000), device: x.ua,
+      })) });
+    }
     if (url === "/api/info") return send(res, 200, { ok: true, sim: SIM, players: mc.size, max: MAX_RANGE });
     if (req.method === "GET" && FILES[url]) {
       const full = path.join(__dirname, FILES[url]);
@@ -462,24 +509,40 @@ const server = http.createServer(async (req, res) => {
 /* ---------- WebSocket ---------- */
 const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 16 * 1024 });
 wss.on("connection", (ws, req) => {
-  const c = { ws, id: 0, name: null, ready: false, hear: {}, audience: [], lastVoice: 0, alive: true };
+  const c = { ws, id: 0, name: null, ready: false, hear: {}, audience: [], lastVoice: 0, alive: true, codec: "pcm", inN: 0, outN: 0, dropN: 0, egN: 0, at: Date.now(), ua: String(req.headers["user-agent"] || "").slice(0, 120) };
   const kill = setTimeout(() => { if (!c.name) ws.close(4000, "auth timeout"); }, 8000);
   ws.on("pong", () => (c.alive = true));
   ws.on("message", (data, isBinary) => {
     if (isBinary) {
-      if (!c.ready || data.length < 64 || data.length > 4096) return;
+      if (!c.ready || data.length < 8 || data.length > 4096) return;
       const ps = mc.get(c.name);
       if (!ps || !ps.mic || ps.deaf) return;
+      // แปลงเป็น PCM เพื่อวัดระดับเสียง (ตัวกันเสียงสะท้อน) / ส่งต่อให้แอปรุ่นเก่าที่รับ PCM
+      let pcm = null;
+      if (c.codec === "adpcm") { if ((data.length - 4) % 2) return; const d = adpcmDec(data); pcm = Buffer.from(d.buffer, d.byteOffset, d.byteLength); }
+      else { if (data.length < 64) return; pcm = data; }
+      c.inN++;
       c.lastVoice = Date.now();
       if (EG_ON) {
         if (!c.eg) c.eg = egNew();
-        const slot = egPush(c, c.lastVoice, pcmRms(data));
-        if (egShouldDrop(c, slot, c.lastVoice)) { egDrops++; return; }
+        const slot = egPush(c, c.lastVoice, pcmRms(pcm));
+        if (egShouldDrop(c, slot, c.lastVoice)) { egDrops++; c.egN++; return; }
       }
-      const out = Buffer.allocUnsafe(2 + data.length);
-      out.writeUInt16BE(c.id, 0);
-      data.copy(out, 2);
-      for (const l of c.audience) if (l.ws.readyState === 1 && l.ws.bufferedAmount < 200000) l.ws.send(out, { binary: true });
+      let outPcm = null, outAd = null;
+      const mk = (b) => { const o = Buffer.allocUnsafe(2 + b.length); o.writeUInt16BE(c.id, 0); Buffer.from(b.buffer, b.byteOffset, b.byteLength).copy(o, 2); return o; };
+      for (const l of c.audience) {
+        if (l.ws.readyState !== 1) continue;
+        if (l.ws.bufferedAmount > SEND_QUEUE_MAX) { l.dropN++; continue; } // เน็ตคนฟังช้า: ทิ้งเฟรมนี้ ไม่ให้ค้างจนไม่ได้ยินใครเลย
+        let o;
+        if (l.codec === "adpcm") {
+          if (!outAd) {
+            if (c.codec === "adpcm") outAd = mk(data);
+            else { if (!c.txSt) c.txSt = { idx: 0 }; outAd = mk(adpcmEnc(new Int16Array(pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + (pcm.length & ~1))), c.txSt)); }
+          }
+          o = outAd;
+        } else o = outPcm || (outPcm = mk(pcm));
+        l.ws.send(o, { binary: true }); l.outN++;
+      }
       return;
     }
     let m;
@@ -492,8 +555,9 @@ wss.on("connection", (ws, req) => {
       const old = byName.get(name);
       if (old && old !== c) old.ws.close(4001, "replaced");
       c.name = name; c.id = nextId++; if (nextId > 65000) nextId = 1;
+      c.codec = m.codec === "adpcm" ? "adpcm" : "pcm"; // แอปเก่าที่ไม่บอก codec = PCM เหมือนเดิม
       byName.set(name, c); clients.add(c); clearTimeout(kill);
-      ws.send(JSON.stringify({ t: "hello", name, sim: SIM, max: MAX_RANGE }));
+      ws.send(JSON.stringify({ t: "hello", name, sim: SIM, max: MAX_RANGE, codec: c.codec }));
     } else if (!c.name) {
       return;
     } else if (m.t === "ready") {
